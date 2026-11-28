@@ -8,7 +8,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence, Tuple
 
-from yeyu_control.course.base import CourseDriver, CourseJudge, SensorFrame
+from yeyu_control.course.base import ArucoObservation, CourseDriver, CourseJudge, SensorFrame
 from yeyu_control.states.stage_result import StageResult
 
 Point = Tuple[float, float]
@@ -83,6 +83,28 @@ def make_camera_sensor(path: Sequence[Point], lookahead=0.25, half_view=0.25):
     return sensor
 
 
+def make_marker_sensor(marker_xy: Point, fov_half_rad=0.5, max_range=4.0, min_range=0.05):
+    """ArUco 관측 모델. 시야에서 벗어나도 마지막 관측과 시각을 유지한다 (노드의 latest_observation 과 동일)."""
+    last = {'obs': None, 'time': None}
+
+    def sensor(r: DiffDriveSim, t: float) -> SensorFrame:
+        dx, dy = marker_xy[0] - r.x, marker_xy[1] - r.y
+        c, s = math.cos(r.yaw), math.sin(r.yaw)
+        forward = dx * c + dy * s
+        left = -dx * s + dy * c
+        x_m, z_m = -left, forward
+        bearing = math.atan2(x_m, max(z_m, 1e-6))
+        if min_range < z_m < max_range and abs(bearing) <= fov_half_rad:
+            last['obs'] = ArucoObservation(
+                marker_id=5, x_m=x_m, y_m=0.0, z_m=z_m, bearing_rad=bearing,
+                marker_normal_yaw_rad=0.0, center_x=0.0, center_y=0.0,
+                image_width=640, image_height=480, area=0.0)
+            last['time'] = t
+        return SensorFrame(yaw=r.yaw, odom_received=True,
+                           marker=last['obs'], marker_time=last['time'])
+    return sensor
+
+
 # ---------------- 폐루프 하네스 ----------------
 @dataclass
 class RunResult:
@@ -93,11 +115,12 @@ class RunResult:
     states: set = field(default_factory=set)                                  # 방문한 driver.state
 
 
-def run_closed_loop(driver: CourseDriver, judge: CourseJudge, sensor: Callable,
+def run_closed_loop(driver: CourseDriver, judge: Optional[CourseJudge], sensor: Callable,
                     robot: DiffDriveSim, *, dt=0.02, control_dt=0.05,
                     max_sec=400.0, t0=1000.0) -> RunResult:
-    driver.reset()
-    judge.reset(t0)
+    driver.reset(t0)
+    if judge is not None:
+        judge.reset(t0)
     t = t0
     cmd = (0.0, 0.0)
     next_ctl = t0
@@ -113,10 +136,17 @@ def run_closed_loop(driver: CourseDriver, judge: CourseJudge, sensor: Callable,
             if out.abort_reason:
                 res.result, res.reason = StageResult.FAIL, f'주행기 중단: {out.abort_reason}'
                 break
-            v = judge.update(t, robot.x, robot.y)
-            if v.result != StageResult.IN_PROGRESS:
-                res.result, res.reason = v.result, v.reason
+            if getattr(out, 'done', False):
+                res.result, res.reason = StageResult.PASS, '주행기 완료 선언'
                 break
+            if getattr(out, 'failed', False):
+                res.result, res.reason = StageResult.FAIL, f'주행기 실패 선언: {getattr(out, "fail_reason", "")}'
+                break
+            if judge is not None:
+                v = judge.update(t, robot.x, robot.y)
+                if v.result != StageResult.IN_PROGRESS:
+                    res.result, res.reason = v.result, v.reason
+                    break
         robot.step(cmd[0], cmd[1], dt)
         res.trace.append((t - t0, robot.x, robot.y))
         t += dt

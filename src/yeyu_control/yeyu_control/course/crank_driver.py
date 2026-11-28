@@ -32,7 +32,7 @@ class CrankDriver(CourseDriver):
         self.p = params or CrankParams()
         self.reset()
 
-    def reset(self) -> None:
+    def reset(self, now: float = 0.0) -> None:
         self.state = LineCourseState.LINE_FOLLOWING
         self._line_lost_since: Optional[float] = None
         self._last_meaningful_ir: Tuple[int, int, int] = (0, 1, 0)

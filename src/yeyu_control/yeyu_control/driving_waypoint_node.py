@@ -4,7 +4,6 @@ import yaml
 import rclpy
 import threading
 from enum import Enum
-from dataclasses import dataclass
 from typing import Optional
 
 from rclpy.node import Node
@@ -29,14 +28,15 @@ from yeyu_msgs.msg import DrivingStatus, AudioCommand
 from yeyu_msgs.msg import IRSensor
 from yeyu_msgs.srv import StartRetry
 from yeyu_control.states.driving_mode import DrivingMode
-from yeyu_control.states.parking_state import ParkingState
 from yeyu_control.states.stage_result import StageResult
 from yeyu_control.states.linecourse_state import LineCourseState
 from yeyu_control.states.linecourse_state import SCourseState
-from yeyu_control.course.base import SensorFrame
+from yeyu_control.course.base import ArucoObservation, SensorFrame
 from yeyu_control.course.crank_driver import CrankDriver, CrankParams
 from yeyu_control.course.s_course_driver import SCourseDriver, SCourseParams
 from yeyu_control.course.arrival_judge import ArrivalJudge
+from yeyu_control.course.signal_judge import SignalJudge
+from yeyu_control.course.parking_driver import ParkingDriver, ParkingParams
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge, CvBridgeError
 import subprocess
@@ -90,21 +90,6 @@ RETRY_ENTRY = {
 HOME_WP_INDEX = 10
 
 
-@dataclass
-class ArucoObservation:
-    marker_id: int
-    x_m: float
-    y_m: float
-    z_m: float
-    bearing_rad: float
-    marker_normal_yaw_rad: float
-    center_x: float
-    center_y: float
-    image_width: int
-    image_height: int
-    area: float
-
-
 class DrivingNode(Node):
     def __init__(self):
         super().__init__('driving_node')
@@ -118,9 +103,8 @@ class DrivingNode(Node):
         self.wifi_check_lock = threading.Lock()
 
         self.wp_index = 0
-        self.green_count = 0
+        self.signal_judge = SignalJudge()
         self.blue_count = 0
-        self.signal_wait_enter_time = None
         self.accel_zone_enter_time = None
         self.ACCEL_GRACE_PERIOD_SEC = 2.0
         self.accel_zone_max_speed = 0.0
@@ -196,12 +180,8 @@ class DrivingNode(Node):
 
         self.latest_observation: Optional[ArucoObservation] = None
         self.last_marker_time = self.get_clock().now() - Duration(seconds=999.0)
-        self.parking_state = ParkingState.SEARCH_MARKER
-        self.parking_state_enter_time = self.get_clock().now()
-        self.parking_start_time = self.get_clock().now()
+        self.parking_driver = None   # _reset_parking_state 에서 생성
         self.last_log_time = self.get_clock().now() - Duration(seconds=999.0)
-        self.parking_retry_count = 0
-        self.last_tracking_angular_z = 0.0
 
         self.aruco_dict, self.aruco_params, self.aruco_detector = self._create_aruco_detector(
             self.aruco_dictionary_name
@@ -450,7 +430,7 @@ class DrivingNode(Node):
             obs = self.latest_observation
         msg.error_lateral = float(obs.x_m) if obs is not None else 0.0
         msg.error_distance = float(obs.z_m - self.parking_stop_distance_m) if obs is not None else 0.0
-        msg.retry_count = self.parking_retry_count
+        msg.retry_count = self.parking_driver.retry_count if self.parking_driver is not None else 0
         self.status_pub.publish(msg)
 
     def _report_stage(self, stage: str, result: StageResult, reason: str = ''):
@@ -484,7 +464,6 @@ class DrivingNode(Node):
         self.run_phase = RunPhase.RETRY
         self.retry_target = target
         self._report_stage(target, StageResult.IN_PROGRESS, '재시험 시작')
-        self.green_count = 0
         self.blue_count = 0
 
         self.wp_index = entry['wp_index']
@@ -716,7 +695,7 @@ class DrivingNode(Node):
                         self.s_course_timer = self.create_timer(self.timer_period, self.s_course_control_loop)
                 elif self.mode == DrivingMode.SIGNAL_WAIT:
                     self.set_led('SIGNAL_WAIT')
-                    self.signal_wait_enter_time = self.get_clock().now()
+                    self.signal_judge.reset(self._now_sec())
                     self._report_stage('SIGNAL_WAIT', StageResult.IN_PROGRESS, '')
                 elif self.mode == DrivingMode.ACCEL_ZONE:
                     self.set_led('ACCEL_ZONE')
@@ -804,24 +783,15 @@ class DrivingNode(Node):
             return
 
         color = self.detect_signal_color(flipped)
-        if color == 'green':
-            self.green_count += 1
-            if self.green_count >= 3:
-                self._report_stage('SIGNAL_WAIT', StageResult.PASS, '초록 신호 3프레임 연속 인식')
-                self.notify_tts('신호등이 초록불로 감지되었습니다. 재출발합니다.')
-                self.green_count = 0
-                self._after_signal_wait_result()
-                return
-        else:
-            self.green_count = 0
-
-        elapsed = (self.get_clock().now() - self.signal_wait_enter_time).nanoseconds / 1e9
-        if elapsed > 5.0:
-            reason = f'{elapsed:.1f}초간 재출발 실패 (제한 5초)'
-            self._report_stage('SIGNAL_WAIT', StageResult.FAIL, reason)
-            self.get_logger().warn(f'[SIGNAL_WAIT] {reason}')
+        verdict = self.signal_judge.update(self._now_sec(), color)
+        if verdict.result == StageResult.PASS:
+            self._report_stage('SIGNAL_WAIT', StageResult.PASS, verdict.reason)
+            self.notify_tts('신호등이 초록불로 감지되었습니다. 재출발합니다.')
+            self._after_signal_wait_result()
+        elif verdict.result == StageResult.FAIL:
+            self._report_stage('SIGNAL_WAIT', StageResult.FAIL, verdict.reason)
+            self.get_logger().warn(f'[SIGNAL_WAIT] {verdict.reason}')
             self.notify_tts('신호대기 시간이 초과되었습니다.')
-            self.green_count = 0
             self._after_signal_wait_result()
 
     def _after_signal_wait_result(self):
@@ -1184,200 +1154,72 @@ class DrivingNode(Node):
         if self.mode != DrivingMode.PARKING:
             return
 
-        if self._elapsed(self.parking_start_time) > self.max_parking_time_sec:
-            if self.parking_state not in [ParkingState.DONE, ParkingState.FAILED]:
-                self._transition_parking(ParkingState.FAILED, 'max parking time exceeded')
-
-        if self.parking_state == ParkingState.DONE:
-            self._publish_cmd(Twist())
-            return
-
-        if self.parking_state == ParkingState.FAILED:
-            if self.stage_results['PARKING'] != StageResult.FAIL:
-                reason = f'재시도 {self.parking_retry_count}/{self.max_retry_count}회 소진, 마커 정렬 실패'
-                self._report_stage('PARKING', StageResult.FAIL, reason)
-                self.notify_tts('직각주차에 실패했습니다.')
-
-                if self.parking_timer is not None:
-                    self.parking_timer.cancel()
-                    self.parking_timer = None
-
-                if self.run_phase == RunPhase.RETRY:
-                    self._finish_retry()
-                else:
-                    self.wp_index = 9
-                    self.mode = DrivingMode.NAV_TO_END
-                    self.set_led('END')
-                    self._publish_status('NAV_TO_END', 'IN_PROGRESS', '주차 실패, 도착점으로 이동 중')   # [병합: A]
-                    self.send_waypoint(self.waypoints[self.wp_index])
-            self._publish_cmd(Twist())
-            return
-
-        if self.parking_state == ParkingState.SEARCH_MARKER:
-            self._handle_parking_search()
-        elif self.parking_state == ParkingState.APPROACH_PRE_DOCK:
-            self._handle_approach_pre_dock()
-        elif self.parking_state == ParkingState.ALIGN_AXIS:
-            self._handle_parking_align()
-        elif self.parking_state == ParkingState.FINAL_APPROACH:
-            self._handle_parking_final()
-        elif self.parking_state == ParkingState.RECOVERY:
-            self._handle_parking_recovery()
-
-    def _get_tracking_observation(self, lost_reason: str) -> Optional[ArucoObservation]:
         with self.data_lock:
             obs = self.latest_observation
             marker_time = self.last_marker_time
+        out = self.parking_driver.step(self._now_sec(), SensorFrame(
+            marker=obs, marker_time=marker_time.nanoseconds * 1e-9))
 
-        if obs is None:
-            self._publish_cmd(Twist())
-            self._start_parking_recovery(lost_reason)
-            return None
-        age = self._elapsed(marker_time)
-        if age > self.marker_lost_timeout_sec:
-            self._publish_cmd(Twist())
-            self._start_parking_recovery(lost_reason)
-            return None
-        if age > self.stale_stop_timeout_sec:
-            self._publish_cmd(Twist())
-            self._throttled_info(f'waiting for marker reacquisition, age={age:.2f}s')
-            return None
-        return obs
+        for msg in out.infos:
+            self.get_logger().info(msg)
+        for msg in out.throttled_infos:
+            self._throttled_info(msg)
 
-    def _handle_parking_search(self):
-        obs = self.get_valid_observation()
-        if obs is not None:
-            self._publish_cmd(Twist())
-            self._transition_parking(ParkingState.APPROACH_PRE_DOCK, 'marker acquired')
+        if out.failed:
+            self._handle_parking_failed(out.fail_reason)
+            if out.cmd is not None:
+                self.publish_cmd(out.cmd.linear, out.cmd.angular)
             return
-
-        elapsed = self._elapsed(self.parking_state_enter_time)
-        if self.last_tracking_angular_z > 0.0:
-            initial_direction = -1.0
-        elif self.last_tracking_angular_z < 0.0:
-            initial_direction = 1.0
-        else:
-            initial_direction = 1.0
-
-        if elapsed < 2.0:
-            direction = initial_direction
-        else:
-            search_phase = int((elapsed - 2.0) / 60.0)
-            direction = -initial_direction if search_phase % 2 == 0 else initial_direction
-
-        angular_z = direction * min(self.search_angular_speed_rps, 0.12)
-        cmd = Twist()
-        cmd.angular.z = angular_z
-        self._publish_cmd(cmd)
-        self._throttled_info(f'SEARCH_MARKER: direction={direction:+.0f}, angular_z={angular_z:+.3f}')
-
-    def _handle_approach_pre_dock(self):
-        obs = self._get_tracking_observation('marker lost during pre-dock approach')
-        if obs is None:
-            return
-        distance_error = obs.z_m - self.pre_dock_distance_m
-        if abs(distance_error) <= self.pre_dock_tolerance_m:
-            self._transition_parking(ParkingState.ALIGN_AXIS, 'pre-dock distance reached')
-            self.cmd_pub.publish(Twist())
-            return
-        linear_x = self.k_z * distance_error
-        if linear_x > 0.0:
-            linear_x = max(self.min_approach_speed_mps, linear_x)
-        linear_x = self._clamp(linear_x, -self.max_reverse_speed_mps, self.max_approach_speed_mps)
-        angular_z = self.compute_approach_angular(obs)
-        self.publish_cmd(linear_x, angular_z)
-        self._throttled_info(
-            f'APPROACH_PRE_DOCK: z={obs.z_m:.3f}, x={obs.x_m:.3f}, '
-            f'bearing={obs.bearing_rad:.3f}, cmd=({linear_x:.3f}, {angular_z:.3f})')
-
-    def _handle_parking_align(self):
-        obs = self._get_tracking_observation('marker lost during align')
-        if obs is None:
-            return
-        aligned = (abs(obs.x_m) <= self.final_lateral_limit_m and abs(obs.bearing_rad) <= self.final_bearing_limit_rad)
-        if aligned:
-            self._transition_parking(ParkingState.FINAL_APPROACH, 'axis aligned')
-            self._publish_cmd(Twist())
-            return
-        angular_z = self.compute_approach_angular(obs)
-        angular_z = self._clamp(angular_z, -0.08, 0.08)
-        linear_x = 0.012 if abs(obs.bearing_rad) <= 0.12 else 0.0
-        self.publish_cmd(linear_x, angular_z)
-        self.last_tracking_angular_z = angular_z
-
-    def _handle_parking_final(self):
-        obs = self._get_tracking_observation('marker lost during final approach')
-        if obs is None:
-            return
-        if abs(obs.x_m) > self.final_lateral_limit_m * 2:
-            self._transition_parking(ParkingState.ALIGN_AXIS, 'final lateral error too large')
-            self.cmd_pub.publish(Twist())
-            return
-        if abs(obs.bearing_rad) > self.final_bearing_limit_rad * 2:
-            self._transition_parking(ParkingState.ALIGN_AXIS, 'final bearing error too large')
-            self.cmd_pub.publish(Twist())
-            return
-
-        if obs.z_m <= self.parking_stop_distance_m:
-            self._publish_cmd(Twist())
-            self._transition_parking(ParkingState.DONE, 'parking distance reached')
+        if out.cmd is not None:
+            self.publish_cmd(out.cmd.linear, out.cmd.angular)
+        if out.done:
             self._on_parking_done()
+
+    def _handle_parking_failed(self, reason: str):
+        if self.stage_results['PARKING'] == StageResult.FAIL:
             return
+        self._report_stage('PARKING', StageResult.FAIL, reason)
+        self.notify_tts('직각주차에 실패했습니다.')
 
-        angular_z = -self.k_final_bearing * obs.bearing_rad - self.k_final_lateral * obs.x_m
-        angular_z = self._clamp(angular_z, -self.max_angular_speed_rps * 0.5, self.max_angular_speed_rps * 0.5)
-        self.publish_cmd(self.final_approach_speed_mps, angular_z)
-        self._throttled_info(
-            f'FINAL_APPROACH: z={obs.z_m:.3f}, x={obs.x_m:.3f}, '
-            f'bearing={obs.bearing_rad:.3f}, cmd=({self.final_approach_speed_mps:.3f}, {angular_z:.3f})')
+        if self.parking_timer is not None:
+            self.parking_timer.cancel()
+            self.parking_timer = None
 
-    def _handle_parking_recovery(self):
-        elapsed = self._elapsed(self.parking_state_enter_time)
-        if elapsed < self.recovery_backup_time_sec:
-            self.publish_cmd(-self.max_reverse_speed_mps, 0.0)
-            self._throttled_info(
-                f'RECOVERY_BACKUP: backing up, retry={self.parking_retry_count}/{self.max_retry_count}')
-            return
-        if self.parking_retry_count >= self.max_retry_count:
-            self._transition_parking(ParkingState.FAILED, 'retry count exceeded')
-            self._publish_cmd(Twist())
-            return
-        self._transition_parking(ParkingState.SEARCH_MARKER, 'recovery finished')
-
-    def compute_approach_angular(self, obs: ArucoObservation) -> float:
-        angular_z = -self.k_bearing * obs.bearing_rad
-        return self._clamp(angular_z, -self.max_angular_speed_rps, self.max_angular_speed_rps)
-
-    def _start_parking_recovery(self, reason: str):
-        self.parking_retry_count += 1
-        self._transition_parking(ParkingState.RECOVERY, reason)
-
-    def _transition_parking(self, new_state: ParkingState, reason: str = ''):
-        if self.parking_state == new_state:
-            return
-        old = self.parking_state
-        self.parking_state = new_state
-        self.parking_state_enter_time = self.get_clock().now()
-        self.get_logger().info(f'PARKING STATE: {old.value} -> {new_state.value}. reason={reason}')
-
-    def get_valid_observation(self) -> Optional[ArucoObservation]:
-        with self.data_lock:
-            obs = self.latest_observation
-            marker_time = self.last_marker_time
-        if obs is None:
-            return None
-        if self._elapsed(marker_time) > self.marker_lost_timeout_sec:
-            return None
-        return obs
+        if self.run_phase == RunPhase.RETRY:
+            self._finish_retry()
+        else:
+            self.wp_index = 9
+            self.mode = DrivingMode.NAV_TO_END
+            self.set_led('END')
+            self._publish_status('NAV_TO_END', 'IN_PROGRESS', '주차 실패, 도착점으로 이동 중')   # [병합: A]
+            self.send_waypoint(self.waypoints[self.wp_index])
 
     def _reset_parking_state(self):
-        self.parking_state = ParkingState.SEARCH_MARKER
-        self.parking_state_enter_time = self.get_clock().now()
-        self.parking_start_time = self.get_clock().now()
-        self.parking_retry_count = 0
+        if self.parking_driver is None:   # last_tracking_angular_z 를 재시도 간 유지하려고 한 번만 생성
+            self.parking_driver = ParkingDriver(ParkingParams(
+                pre_dock_distance_m=self.pre_dock_distance_m,
+                pre_dock_tolerance_m=self.pre_dock_tolerance_m,
+                parking_stop_distance_m=self.parking_stop_distance_m,
+                final_lateral_limit_m=self.final_lateral_limit_m,
+                final_bearing_limit_rad=self.final_bearing_limit_rad,
+                max_approach_speed_mps=self.max_approach_speed_mps,
+                min_approach_speed_mps=self.min_approach_speed_mps,
+                final_approach_speed_mps=self.final_approach_speed_mps,
+                max_angular_speed_rps=self.max_angular_speed_rps,
+                max_reverse_speed_mps=self.max_reverse_speed_mps,
+                k_z=self.k_z,
+                k_bearing=self.k_bearing,
+                k_final_bearing=self.k_final_bearing,
+                k_final_lateral=self.k_final_lateral,
+                search_angular_speed_rps=self.search_angular_speed_rps,
+                marker_lost_timeout_sec=self.marker_lost_timeout_sec,
+                stale_stop_timeout_sec=self.stale_stop_timeout_sec,
+                recovery_backup_time_sec=self.recovery_backup_time_sec,
+                max_retry_count=self.max_retry_count,
+                max_parking_time_sec=self.max_parking_time_sec))
+        self.parking_driver.reset(self._now_sec())
         with self.data_lock:
             self.latest_observation = None
-
 
     def _publish_cmd(self, cmd: Twist) -> None:
         if not self.enable_motion:
@@ -1390,9 +1232,6 @@ class DrivingNode(Node):
         cmd = Twist()
         cmd.linear.x = self._clamp(linear_x, -self.max_reverse_speed_mps, self.max_approach_speed_mps)
         cmd.angular.z = self._clamp(angular_z, -self.max_angular_speed_rps, self.max_angular_speed_rps)
-        if (self.parking_state in [ParkingState.APPROACH_PRE_DOCK, ParkingState.ALIGN_AXIS, ParkingState.FINAL_APPROACH]
-                and abs(cmd.angular.z) > 0.01):
-            self.last_tracking_angular_z = cmd.angular.z
         self._publish_cmd(cmd)
 
     def _on_parking_done(self):
@@ -1419,14 +1258,14 @@ class DrivingNode(Node):
             cv2.aruco.drawDetectedMarkers(debug, corners, ids)
         h, w = debug.shape[:2]
         cv2.line(debug, (w // 2, 0), (w // 2, h), (255, 255, 255), 1)
-        cv2.putText(debug, f'state={self.parking_state.value}', (10, 25),
+        cv2.putText(debug, f'state={self.parking_driver.state.value if self.parking_driver else "-"}', (10, 25),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.60, (255, 255, 0), 2, cv2.LINE_AA)
 
         if observation is not None:
             cx, cy = int(observation.center_x), int(observation.center_y)
             cv2.circle(debug, (cx, cy), 5, (0, 0, 255), -1)
             info_1 = f'id={observation.marker_id} z={observation.z_m:.2f}m x={observation.x_m:.2f}m'
-            info_2 = f'bearing={observation.bearing_rad:.2f} retry={self.parking_retry_count}/{self.max_retry_count}'
+            info_2 = f'bearing={observation.bearing_rad:.2f} retry={self.parking_driver.retry_count if self.parking_driver else 0}/{self.max_retry_count}'
             cv2.putText(debug, info_1, (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 255, 0), 2, cv2.LINE_AA)
             cv2.putText(debug, info_2, (10, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 255, 0), 2, cv2.LINE_AA)
             if selected_index is not None and self.camera_matrix is not None and self.dist_coeffs is not None:

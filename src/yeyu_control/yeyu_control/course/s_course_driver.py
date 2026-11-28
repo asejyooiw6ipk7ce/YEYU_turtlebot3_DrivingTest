@@ -26,7 +26,7 @@ class SCourseDriver(CourseDriver):
     def __init__(self, params: SCourseParams = None):
         self.p = params or SCourseParams()
 
-    def reset(self) -> None:
+    def reset(self, now: float = 0.0) -> None:
         pass   # 내부 상태 없음
 
     def step(self, now: float, s: SensorFrame) -> DriveOutput:
