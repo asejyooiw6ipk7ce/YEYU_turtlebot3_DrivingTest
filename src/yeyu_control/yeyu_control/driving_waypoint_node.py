@@ -36,6 +36,8 @@ from yeyu_control.course.crank_driver import CrankDriver, CrankParams
 from yeyu_control.course.s_course_driver import SCourseDriver, SCourseParams
 from yeyu_control.course.arrival_judge import ArrivalJudge
 from yeyu_control.course.signal_judge import SignalJudge
+from yeyu_control.course.accel_judge import AccelZoneJudge
+from yeyu_control.course.frame_trigger import ConsecutiveFrameTrigger
 from yeyu_control.course.parking_driver import ParkingDriver, ParkingParams
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge, CvBridgeError
@@ -104,17 +106,18 @@ class DrivingNode(Node):
 
         self.wp_index = 0
         self.signal_judge = SignalJudge()
-        self.blue_count = 0
+        self.speed_sign_trigger = ConsecutiveFrameTrigger(3)
         self.accel_zone_enter_time = None
         self.ACCEL_GRACE_PERIOD_SEC = 2.0
-        self.accel_zone_max_speed = 0.0
         self.ACCEL_TARGET_SPEED = 0.18
         
 
         self.ACCEL_SUSTAIN_SEC = 0.5
         self.ACCEL_DIP_TOLERANCE_SEC = 0.15
-        self.accel_last_below_time = None
-        self.accel_sustain_start = None
+        self.accel_judge = AccelZoneJudge(
+            target_speed=self.ACCEL_TARGET_SPEED,
+            sustain_sec=self.ACCEL_SUSTAIN_SEC,
+            dip_tolerance_sec=self.ACCEL_DIP_TOLERANCE_SEC)
         self.current_linear_x = 0.0   # [수정] accel_zone_check_loop에서 쓸 최신 오도메트리 속도 저장용
 
         # --- [병합: A] 장애물(초음파) 감지 상태 ---
@@ -464,7 +467,7 @@ class DrivingNode(Node):
         self.run_phase = RunPhase.RETRY
         self.retry_target = target
         self._report_stage(target, StageResult.IN_PROGRESS, '재시험 시작')
-        self.blue_count = 0
+        self.speed_sign_trigger.reset()
 
         self.wp_index = entry['wp_index']
         self.mode = entry['mode']
@@ -477,9 +480,7 @@ class DrivingNode(Node):
             self._reset_s_course_state()
         elif target == 'ACCEL_ZONE':
             self.accel_zone_enter_time = None
-            self.accel_zone_max_speed = 0.0
-            self.accel_sustain_start = None
-            self.accel_last_below_time = None
+            self.accel_judge.reset()
 
         if target != 'TRACING_CRANK':
             self.vision_enable = True
@@ -627,7 +628,7 @@ class DrivingNode(Node):
                     self.accel_timer = None
 
                 if self.stage_results['ACCEL_ZONE'] == StageResult.IN_PROGRESS:
-                    reason = f'{self.ACCEL_SUSTAIN_SEC}초 연속 유지 실패 (최고 {self.accel_zone_max_speed:.3f} m/s)'
+                    reason = self.accel_judge.finalize().reason
                     self._report_stage('ACCEL_ZONE', StageResult.FAIL, reason)
                     self.notify_tts('가속구간에서 충분히 가속하지 못했습니다.')
 
@@ -802,24 +803,18 @@ class DrivingNode(Node):
 
     def _process_speed_sign(self, flipped):
         color = self.detect_speed_sign(flipped)
-        if color == 'blue':
-            self.blue_count += 1
-            if self.blue_count >= 3:
-                self.blue_count = 0
-                self.notify_tts('가속표지판이 감지되었습니다. 제한 속도 내로 이동합니다.')
-                self.mode = DrivingMode.NAV_TO_PARKING
-                self.set_speed(0.22)
-                self.set_inflation_radius_pair(   # [병합: A]
-                    self.ACCEL_LOCAL_INFLATION_RADIUS, self.ACCEL_GLOBAL_INFLATION_RADIUS)
-                self.accel_zone_enter_time = self.get_clock().now()
-                self.accel_zone_max_speed = 0.0
-                self.accel_sustain_start = None
-                self.wp_index = 7
-                self.send_waypoint(self.waypoints[self.wp_index])
-                if self.accel_timer is None:
-                    self.accel_timer = self.create_timer(self.timer_period, self.accel_zone_check_loop)
-        else:
-            self.blue_count = 0
+        if self.speed_sign_trigger.update(color == 'blue'):
+            self.notify_tts('가속표지판이 감지되었습니다. 제한 속도 내로 이동합니다.')
+            self.mode = DrivingMode.NAV_TO_PARKING
+            self.set_speed(0.22)
+            self.set_inflation_radius_pair(   # [병합: A]
+                self.ACCEL_LOCAL_INFLATION_RADIUS, self.ACCEL_GLOBAL_INFLATION_RADIUS)
+            self.accel_zone_enter_time = self.get_clock().now()
+            self.accel_judge.reset()
+            self.wp_index = 7
+            self.send_waypoint(self.waypoints[self.wp_index])
+            if self.accel_timer is None:
+                self.accel_timer = self.create_timer(self.timer_period, self.accel_zone_check_loop)
 
     # ================= [병합: A] 장애물(초음파) 대응 =================
     def on_obstacle_distance(self, msg: Float32):
@@ -1070,40 +1065,17 @@ class DrivingNode(Node):
             return
 
         if self.mode != DrivingMode.NAV_TO_PARKING or self.accel_zone_enter_time is None:
-            self.accel_sustain_start = None
-            self.accel_last_below_time = None
+            self.accel_judge.idle()
             return
 
-        linear_x = self.current_linear_x   # [수정] 정의되지 않던 msg.twist... 대신 on_odom이 저장해둔 값 사용
-
-        if linear_x > self.accel_zone_max_speed:
-            self.accel_zone_max_speed = linear_x
-
-        now = self.get_clock().now()
-
-        if linear_x >= self.ACCEL_TARGET_SPEED:
-            if self.accel_sustain_start is None:
-                self.accel_sustain_start = now
-            self.accel_last_below_time = None
-
-            sustained = (now - self.accel_sustain_start).nanoseconds / 1e9
-            if sustained >= self.ACCEL_SUSTAIN_SEC:
-                if self.stage_results['ACCEL_ZONE'] == StageResult.IN_PROGRESS:
-                    reason = (f'{sustained:.2f}초간 {self.ACCEL_TARGET_SPEED} m/s 이상 유지(허용오차 포함) '
-                        f'(최고 {self.accel_zone_max_speed:.3f} m/s)')
-                    self._report_stage('ACCEL_ZONE', StageResult.PASS, reason)
-                    self.get_logger().info(f'[ACCEL_ZONE] {reason}')
-                    self.notify_tts('가속구간을 규정 속도로 통과했습니다.')
-                    if self.accel_timer is not None:
-                        self.accel_timer.cancel()
-                        self.accel_timer = None
-        else:
-            if self.accel_last_below_time is None:
-                self.accel_last_below_time = now
-
-            below_duration = (now - self.accel_last_below_time).nanoseconds / 1e9
-            if below_duration > self.ACCEL_DIP_TOLERANCE_SEC:
-                self.accel_sustain_start = None
+        verdict = self.accel_judge.update(self._now_sec(), self.current_linear_x)   # [수정] on_odom이 저장해둔 값 사용
+        if verdict.result == StageResult.PASS and self.stage_results['ACCEL_ZONE'] == StageResult.IN_PROGRESS:
+            self._report_stage('ACCEL_ZONE', StageResult.PASS, verdict.reason)
+            self.get_logger().info(f'[ACCEL_ZONE] {verdict.reason}')
+            self.notify_tts('가속구간을 규정 속도로 통과했습니다.')
+            if self.accel_timer is not None:
+                self.accel_timer.cancel()
+                self.accel_timer = None
 
     def on_amcl_pose(self, msg: PoseWithCovarianceStamped):
         with self.data_lock:
