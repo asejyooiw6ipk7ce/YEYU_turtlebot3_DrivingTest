@@ -39,7 +39,9 @@ from yeyu_control.course.signal_judge import SignalJudge
 from yeyu_control.course.accel_judge import AccelZoneJudge
 from yeyu_control.course.frame_trigger import ConsecutiveFrameTrigger
 from yeyu_control.course.parking_driver import ParkingParams
-from yeyu_control.course.registry import create_driver, resolve_driver_factory
+from yeyu_control.course.recognizers import ColorThresholdParams
+from yeyu_control.course.registry import (
+    create_driver, create_recognizer, resolve_driver_factory, resolve_recognizer_factory)
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge, CvBridgeError
 import subprocess
@@ -258,6 +260,14 @@ class DrivingNode(Node):
         self.BLUE_HIGHER = np.array([130, 255, 255])
         self.SIGNAL_PIXEL_THRESHOLD = 300
         self.SPEED_SIGN_PIXEL_THRESHOLD = 300
+        self.signal_recognizer = create_recognizer(
+            'SIGNAL_WAIT', self.recognizer_names['SIGNAL_WAIT'],
+            ColorThresholdParams('green', tuple(int(v) for v in self.GREEN_LOWER),
+                                 tuple(int(v) for v in self.GREEN_HIGHER), self.SIGNAL_PIXEL_THRESHOLD))
+        self.speed_sign_recognizer = create_recognizer(
+            'ACCEL_ZONE', self.recognizer_names['ACCEL_ZONE'],
+            ColorThresholdParams('blue', tuple(int(v) for v in self.BLUE_LOWER),
+                                 tuple(int(v) for v in self.BLUE_HIGHER), self.SPEED_SIGN_PIXEL_THRESHOLD))
 
         # --- 초기 상태: 첫 웨이포인트로 출발 ---
         self.mode = DrivingMode.NAV_TO_START
@@ -324,6 +334,9 @@ class DrivingNode(Node):
         self.declare_parameter('crank_driver', 'default')
         self.declare_parameter('s_course_driver', 'default')
         self.declare_parameter('parking_driver', 'default')
+        # 신호대기/가속구간 인식기 선택 (색상 검출 대신 다른 방식으로 교체 가능)
+        self.declare_parameter('signal_recognizer', 'default')
+        self.declare_parameter('speed_sign_recognizer', 'default')
 
     def _load_parking_parameters(self):
         self.image_topic = self.get_parameter('image_topic').value
@@ -360,8 +373,14 @@ class DrivingNode(Node):
             'TRACING_S': str(self.get_parameter('s_course_driver').value),
             'PARKING': str(self.get_parameter('parking_driver').value),
         }
+        self.recognizer_names = {
+            'SIGNAL_WAIT': str(self.get_parameter('signal_recognizer').value),
+            'ACCEL_ZONE': str(self.get_parameter('speed_sign_recognizer').value),
+        }
         for stage, name in self.driver_names.items():   # 잘못된 이름은 시작 시점에 바로 실패
             resolve_driver_factory(stage, name)
+        for stage, name in self.recognizer_names.items():
+            resolve_recognizer_factory(stage, name)
 
         self.CRANK_LINEAR_SPEED = 0.05    # 0.03 -> 0.05
         self.CRANK_STEER_ANGULAR = 0.12   # 0.12 -> 0.15 -> 0.12
@@ -709,9 +728,11 @@ class DrivingNode(Node):
                 elif self.mode == DrivingMode.SIGNAL_WAIT:
                     self.set_led('SIGNAL_WAIT')
                     self.signal_judge.reset(self._now_sec())
+                    self.signal_recognizer.reset()
                     self._report_stage('SIGNAL_WAIT', StageResult.IN_PROGRESS, '')
                 elif self.mode == DrivingMode.ACCEL_ZONE:
                     self.set_led('ACCEL_ZONE')
+                    self.speed_sign_recognizer.reset()
                     self._report_stage('ACCEL_ZONE', StageResult.IN_PROGRESS, '')
                 elif self.mode == DrivingMode.PARKING:
                     self.set_led('PARKING')
@@ -1095,16 +1116,17 @@ class DrivingNode(Node):
             self.current_y = msg.pose.pose.position.y
 
     def detect_signal_color(self, cv_image):
-        hsv = cv2.cvtColor(cv_image, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, self.GREEN_LOWER, self.GREEN_HIGHER)
-        count = cv2.countNonZero(mask)
-        return 'green' if count > self.SIGNAL_PIXEL_THRESHOLD else 'unknown'
+        return self._run_recognizer(self.signal_recognizer, cv_image, 'SIGNAL_WAIT')
 
     def detect_speed_sign(self, cv_image):
-        hsv = cv2.cvtColor(cv_image, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, self.BLUE_LOWER, self.BLUE_HIGHER)
-        count = cv2.countNonZero(mask)
-        return 'blue' if count > self.SPEED_SIGN_PIXEL_THRESHOLD else 'unknown'
+        return self._run_recognizer(self.speed_sign_recognizer, cv_image, 'ACCEL_ZONE')
+
+    def _run_recognizer(self, recognizer, cv_image, stage: str) -> str:
+        try:
+            return recognizer.detect(cv_image)
+        except Exception as e:   # 교체된 인식기의 예외가 타이머 콜백을 죽이지 않게: 미검출로 취급
+            self._throttled_warn(f'[{stage}] 인식기 예외, 미검출로 처리: {e}')
+            return 'unknown'
 
     def _get_bool_parameter(self, name: str) -> bool:
         value = self.get_parameter(name).value

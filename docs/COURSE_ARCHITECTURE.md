@@ -3,7 +3,7 @@
 `driving_waypoint_node.py` 한 파일에 섞여 있던 **코스별 주행 로직**과 **성공/실패 판정 로직**을
 ROS와 무관한 순수 Python 패키지 `yeyu_control/course/` 로 분리한 결과를 정리한 문서입니다.
 
-> **현재 상태**: 순수 로직은 PC에서 pytest 70개로 검증됨. **노드(`driving_waypoint_node.py`)는 실로봇/`rclpy` 환경에서 실행해 보지 못했습니다.**
+> **현재 상태**: 순수 로직은 PC에서 pytest 81개로 검증됨. **노드(`driving_waypoint_node.py`)는 실로봇/`rclpy` 환경에서 실행해 보지 못했습니다.**
 > 실로봇 회귀 확인 전에는 `main` 에 합치지 않는 것을 권장합니다.
 
 ---
@@ -43,7 +43,8 @@ src/yeyu_control/
 │       ├── signal_judge.py          # 신호대기 판정
 │       ├── accel_judge.py           # 가속구간 속도 판정
 │       ├── frame_trigger.py         # N프레임 연속 검출 트리거
-│       ├── registry.py              # 코스별 주행기 선택 (파라미터로 교체)
+│       ├── recognizers.py           # 프레임 인식기 인터페이스 + 색상 검출 기본 구현
+│       ├── registry.py              # 코스별 주행기 / 구간별 인식기 선택 (파라미터로 교체)
 │       ├── examples.py              # 교체용 예시 주행기 (직진만 하는 StraightDriver)
 │       └── sim.py                   # 가상 차동구동 로봇 + 폐루프 하네스 (테스트용)
 └── test/
@@ -53,6 +54,7 @@ src/yeyu_control/
     ├── test_arrival_judge.py
     ├── test_signal_judge.py
     ├── test_registry.py
+    ├── test_recognizers.py
     ├── test_accel_judge.py
     └── test_closed_loop_sim.py      # 주행기+판정기 폐루프 (크랭크/S자/주차/주행기 교체)
 ```
@@ -65,8 +67,8 @@ src/yeyu_control/
 |---|---|---|---|
 | 크랭크 | `CrankDriver` | `ArrivalJudge` (위치) | IR/odom 수집, tf 조회, 결과 보고, 다음 waypoint 전환 |
 | S자 | `SCourseDriver` | `ArrivalJudge` (위치) | 카메라 인식(`_detect_s_line_offset`), tf 조회, 보고 |
-| 신호대기 | (없음, 인식기=`detect_signal_color`) | `SignalJudge` | 색 인식, 보고, TTS |
-| 가속구간 | (없음, Nav2 속도 설정) | `AccelZoneJudge` (오도메트리 속도) | 표지판 인식, `ConsecutiveFrameTrigger` 호출, 속도/팽창반경 설정 |
+| 신호대기 | **인식기** `ColorThresholdRecognizer` (`signal_recognizer`) | `SignalJudge` | 보고, TTS |
+| 가속구간 | **인식기** `ColorThresholdRecognizer` (`speed_sign_recognizer`) + Nav2 속도 설정 | `AccelZoneJudge` (오도메트리 속도) | `ConsecutiveFrameTrigger` 호출, 속도/팽창반경 설정 |
 | 주차 | `ParkingDriver` | **없음** (주행기가 DONE/FAILED 선언) | ArUco 검출, 보고, 다음 waypoint 전환 |
 
 노드는 여전히 **하나**입니다. 코스별 ROS 노드가 생긴 것이 아니라, 노드가 호출하는 **일반 Python 클래스**가 늘어난 구조입니다.
@@ -150,7 +152,33 @@ ros2 run yeyu_control driving_waypoint_node --ros-args \
 - 크랭크: 교체 주행기에 `state` 속성이 없으면 도착 판정은 항상 수행됩니다.
 - 주차: 교체 주행기는 `ParkingOutput`(`done`/`failed`) 을 반환해야 구간이 끝납니다. `retry_count`, `state` 는 있으면 대시보드/디버그 이미지에 표시됩니다.
 - 기본 주행기만 노드가 만든 설정값(`CrankParams` 등)을 받습니다. 교체 주행기는 자체 설정을 가집니다.
-- 신호대기/가속구간은 교체할 주행기 클래스가 없어 이 방식의 대상이 아닙니다.
+- 신호대기/가속구간은 주행기가 아니라 **인식기** 를 교체합니다 (아래 5.2).
+
+### 5.2 인식기 교체 (신호대기 / 가속구간)
+
+두 구간의 "카메라 프레임 → 판단" 부분(기존 HSV 색상 검출)을 `FrameRecognizer` 로 분리했습니다.
+색상 검출 대신 CNN, 강화학습 정책 등 다른 방식으로 바꿔 끼울 수 있습니다.
+
+| 파라미터 | 대상 구간 | 계약 |
+|---|---|---|
+| `signal_recognizer` | 신호대기 | 출발해도 된다고 판단하면 `'green'`, 아니면 그 외 문자열 |
+| `speed_sign_recognizer` | 가속구간 | 가속표지판을 봤다고 판단하면 `'blue'`, 아니면 그 외 문자열 |
+
+```python
+class MyRecognizer(FrameRecognizer):
+    def reset(self): ...                 # 구간 진입 시 호출 (프레임 이력 초기화 등, 선택)
+    def detect(self, frame) -> str: ...  # BGR numpy 이미지 1장 -> 라벨
+```
+
+```bash
+ros2 run yeyu_control driving_waypoint_node --ros-args \
+  -p signal_recognizer:=my_pkg.my_module:MyRecognizer
+```
+
+- 인식기는 **판단만** 하고 PASS/FAIL 은 `SignalJudge` / `AccelZoneJudge` 가 합니다.
+- 인식기 안에서 예외가 나면 노드가 로그를 남기고 `'unknown'`(미검출)으로 처리합니다.
+- 가속구간의 PASS/FAIL 은 인식기와 무관하게 **오도메트리 실측 속도**로만 정해집니다.
+- 강화학습 정책처럼 **행동(속도 명령)을 내는 방식**을 그대로 쓰려면 인식기가 아니라 주행기 수준의 제어권 이양이 필요합니다. 현재는 정책의 "출발/가속 결정"을 라벨로 변환해 쓰는 방식만 지원합니다.
 
 ---
 
@@ -159,6 +187,7 @@ ros2 run yeyu_control driving_waypoint_node --ros-args \
 | 파일 | 내용 |
 |---|---|
 | 단위 테스트 6개 파일 | 주행기/판정기 규칙 (IR 조합별 명령, 회전, 라인 이탈, 주차 상태 전이, 속도 유지/하락, 제한시간 등) |
+| `test_recognizers.py` | 색상 인식기(합성 이미지), 인식기 선택/오류, **인식기만 바꿔 같은 판정기로 채점** |
 | `test_registry.py` | 이름/임포트 경로로 주행기 선택, 오류 처리, **이름만 바꿔 같은 판정기로 채점** |
 | `test_closed_loop_sim.py` | 가상 로봇 폐루프: 크랭크 완주, S자 완주, 주차 4종, **대체 주행기(직진/웨이포인트)를 동일 판정기로 채점** |
 
@@ -196,4 +225,5 @@ python3 -m pytest test -q --ignore=test/test_copyright.py --ignore=test/test_fla
 4. **가속구간 대기에 제한시간이 없음.** 표지판을 인식하지 못하면 `IN_PROGRESS` 로 무한 대기합니다.
 5. **크랭크/S자의 주행기 자체 중단(`abort_reason`)은 레거시.** 외부 주행기에는 `abort_reason` 이 없으므로 판정기의 제한시간(실측 후 설정)이 필요합니다.
 6. **외부(고객사) 주행기 연결(ROS 토픽 어댑터)은 미구현.** 현재 교체는 같은 프로세스의 Python 클래스만 가능합니다. 고객사 주행기의 형태가 정해지면 `CourseDriver` 구현체로 어댑터를 추가하면 됩니다.
-7. 가속구간은 교체할 주행기 클래스가 없음 (Nav2 최대 속도 설정으로 가속).
+7. 가속구간의 가속 동작은 Nav2 최대 속도 설정(`set_speed(0.22)`)이라 교체할 주행기 클래스가 없음. 인식기만 교체 가능.
+8. 신호대기 PASS 는 인식기 출력에 의존함 (3번과 동일 문제). 가속구간 표지판 대기에는 제한시간이 없음 (4번).
