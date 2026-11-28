@@ -33,6 +33,9 @@ from yeyu_control.states.parking_state import ParkingState
 from yeyu_control.states.stage_result import StageResult
 from yeyu_control.states.linecourse_state import LineCourseState
 from yeyu_control.states.linecourse_state import SCourseState
+from yeyu_control.course.base import SensorFrame
+from yeyu_control.course.crank_driver import CrankDriver, CrankParams
+from yeyu_control.course.arrival_judge import ArrivalJudge
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge, CvBridgeError
 import subprocess
@@ -205,11 +208,8 @@ class DrivingNode(Node):
 
         # --- 크랭크 코스 상태 ---
         self.crank_state = LineCourseState.LINE_FOLLOWING
-        self.crank_state_enter_time = self.get_clock().now()
-        self.crank_line_lost_since = None
-        self.last_meaningful_ir = (0, 1, 0)
-        self.crank_turn_start_yaw = 0.0
-        self.crank_turn_target_delta = 0.0
+        self.crank_driver = None   # _reset_crank_state 에서 생성
+        self.crank_judge = None
         self.current_yaw = 0.0
         self.odom_received = False
         with self.data_lock:
@@ -219,11 +219,6 @@ class DrivingNode(Node):
         self.ir_c = 0
         self.ir_r = 0
 
-        self.crank_turn_pending_delta = 0.0
-        self.crank_creep_start_time = None
-        self.crank_creep_target_sec = 0.0
-        self.crank_creep_start_x = None
-        self.crank_creep_start_y = None
         self.odom_x = None
         self.odom_y = None
 
@@ -379,6 +374,7 @@ class DrivingNode(Node):
         self.CRANK_LINE_GRACE_SEC = 0.2
         self.CRANK_ARRIVAL_TOLERANCE_M = 0.15
         self.CRANK_LINE_LOST_TIMEOUT_SEC = 30.0
+        self.CRANK_TIME_LIMIT_SEC = None   # 판정기 제한시간(초). None이면 비활성(기존 동작 유지). 실측 후 설정
         self.CRANK_CREEP_DISTANCE_M = 0.045 # 0.07 -> 0.06 -> 0.07 -> 0.06 -> 0.055(개별노드실행 때 성공butPM2에서 안 됨) -> 0.45
 
         self.S_ROI_TOP_RATIO = 0.6        # 0.85 -> 0.6 : 하단 40%만 봄
@@ -1622,14 +1618,28 @@ class DrivingNode(Node):
             if self.stage_results['TRACING_CRANK'] == StageResult.IN_PROGRESS:
                 self._throttled_status_republish('TRACING_CRANK', StageResult.IN_PROGRESS)
 
+            now = self._now_sec()
+            was_following = self.crank_driver.state == LineCourseState.LINE_FOLLOWING
+            out = self.crank_driver.step(now, SensorFrame(
+                ir=(self.ir_l, self.ir_c, self.ir_r),
+                yaw=self.current_yaw,
+                odom_received=self.odom_received))
 
-            if self.crank_state == LineCourseState.LINE_FOLLOWING:
-                self._handle_crank_following()
-                self._check_crank_arrival()
-            elif self.crank_state == LineCourseState.CREEPING:
-                self._handle_crank_creeping()
-            elif self.crank_state == LineCourseState.TURNING:
-                self._handle_crank_turning()
+            for msg in out.infos:
+                self.get_logger().info(msg)
+            for msg in out.warns:
+                self._throttled_warn(msg)
+            if out.cmd is not None:
+                self.publish_cmd(out.cmd.linear, out.cmd.angular)
+            if out.abort_reason:
+                self._on_crank_failed(out.abort_reason)
+                return
+            if was_following:
+                self._check_crank_arrival(now)
+
+    def _now_sec(self) -> float:
+        return self.get_clock().now().nanoseconds * 1e-9
+
     def _throttled_status_republish(self, stage: str, result: StageResult):
         now = self.get_clock().now()
         last = getattr(self, '_last_status_republish_time', None)
@@ -1641,139 +1651,24 @@ class DrivingNode(Node):
     def _reset_crank_state(self):
         with self.crank_lock:
             self.crank_state = LineCourseState.LINE_FOLLOWING
-            self.crank_state_enter_time = self.get_clock().now()
-            self.crank_line_lost_since = None
-            self.last_meaningful_ir = (0, 1, 0)
-            self.crank_turn_pending_delta = 0.0
-            self.crank_creep_start_time = None 
-            self.crank_course_min_dist = None 
+            self.crank_driver = CrankDriver(CrankParams(
+                linear_speed=self.CRANK_LINEAR_SPEED,
+                steer_angular=self.CRANK_STEER_ANGULAR,
+                recovery_speed=self.CRANK_RECOVERY_SPEED,
+                turn_angular_speed=self.CRANK_TURN_ANGULAR_SPEED,
+                turn_tolerance_rad=self.CRANK_TURN_TOLERANCE_RAD,
+                turn_timeout_sec=self.CRANK_TURN_TIMEOUT_SEC,
+                line_grace_sec=self.CRANK_LINE_GRACE_SEC,
+                line_lost_timeout_sec=self.CRANK_LINE_LOST_TIMEOUT_SEC,
+                creep_distance_m=self.CRANK_CREEP_DISTANCE_M))
+            target = self.waypoints[1]
+            self.crank_judge = ArrivalJudge(
+                float(target['x']), float(target['y']),
+                self.CRANK_ARRIVAL_TOLERANCE_M,
+                time_limit_sec=self.CRANK_TIME_LIMIT_SEC)
+            self.crank_judge.reset(self._now_sec())
 
-    def _handle_crank_following(self):
-        ir = (self.ir_l, self.ir_c, self.ir_r)
-        # self.get_logger().info(f'[CRANK_COURSE] IR={ir}')
-
-        if ir == (1, 1, 0):
-            self.crank_line_lost_since = None
-            self._start_crank_creep_forward(90.0)
-            return
-        if ir == (0, 1, 1):
-            self.crank_line_lost_since = None
-            self._start_crank_creep_forward(-90.0)
-            return
-        if ir == (0, 1, 0):
-            self.crank_line_lost_since = None
-            self.last_meaningful_ir = ir
-            self.publish_cmd(self.CRANK_LINEAR_SPEED, 0.0)
-            # self.get_logger().info(f'[TRACING_CRANK] IR={ir}, 직진 유지, cmd=({self.CRANK_LINEAR_SPEED:.3f}, 0.0)')
-            return
-        if ir == (1, 0, 0):
-            self.crank_line_lost_since = None
-            self.last_meaningful_ir = ir
-            self.publish_cmd(self.CRANK_RECOVERY_SPEED, self.CRANK_STEER_ANGULAR)
-            # self.get_logger().info(f'[CRANK_COURSE] IR={ir}, 왼쪽으로 회전, cmd=({self.CRANK_LINEAR_SPEED:.3f}, {self.CRANK_STEER_ANGULAR:.3f})')
-            return
-        if ir == (0, 0, 1):
-            self.crank_line_lost_since = None
-            self.last_meaningful_ir = ir
-            self.publish_cmd(self.CRANK_RECOVERY_SPEED, -self.CRANK_STEER_ANGULAR)
-            # self.get_logger().info(f'[CRANK_COURSE] IR={ir}, 오른쪽으로 회전, cmd=({self.CRANK_LINEAR_SPEED:.3f}, {-self.CRANK_STEER_ANGULAR:.3f})')
-            return
-        if ir == (0, 0, 0):
-            self._handle_crank_line_lost()
-            return
-
-        self._throttled_warn(f'[TRACING_CRANK] 예상치 못한 IR 조합:{ir}')
-
-    def _handle_crank_line_lost(self):
-        now = self.get_clock().now()
-        if self.crank_line_lost_since is None:
-            self.crank_line_lost_since = now
-
-        elapsed = (now - self.crank_line_lost_since).nanoseconds / 1e9
-
-        if elapsed < self.CRANK_LINE_GRACE_SEC:
-            return
-
-        if elapsed < self.CRANK_LINE_LOST_TIMEOUT_SEC:
-            if self.last_meaningful_ir == (1, 0, 0):
-                # self.publish_cmd(self.CRANK_RECOVERY_SPEED, self.CRANK_STEER_ANGULAR)
-                # ! 가속 시도 : 100,001일 때의 속도도 동일하게 + 각속도도 더 올림
-                self.publish_cmd(self.CRANK_RECOVERY_SPEED, self.CRANK_STEER_ANGULAR)
-            elif self.last_meaningful_ir == (0, 0, 1):
-                # self.publish_cmd(self.CRANK_RECOVERY_SPEED, -self.CRANK_STEER_ANGULAR)
-                # ! 가속 시도 : 100,001일 때의 속도도 동일하게 + 각속도도 더 올림
-                self.publish_cmd(self.CRANK_RECOVERY_SPEED, -self.CRANK_STEER_ANGULAR)
-            else:
-                self.publish_cmd(self.CRANK_RECOVERY_SPEED, 0.0)
-            return
-
-        self._on_crank_failed('IR 라인 이탈 지속, 복구 시간 초과')
-
-    def _start_crank_creep_forward(self, target_delta_deg: float):
-        self.crank_turn_pending_delta = target_delta_deg
-        self.crank_creep_start_time = self.get_clock().now()
-
-        # # ! PM2 CPU문제로 인해 특정시간 만큼이동 대신 odom 받아서 dist까지 이동으로 변경
-        self.crank_creep_target_sec = self.CRANK_CREEP_DISTANCE_M / self.CRANK_LINEAR_SPEED
-        # with self.data_lock:
-        #     self.crank_creep_start_x = self.odom_x
-        #     self.crank_creep_start_y = self.odom_y
-
-        self.crank_state = LineCourseState.CREEPING
-        self.publish_cmd(self.CRANK_LINEAR_SPEED, 0.0)
-        self.get_logger().info(f'[TRACING_CRANK] CREEPING 시작, target_sec={self.crank_creep_target_sec:.3f}')
-        # self.get_logger().info(f'[TRACING_CRANK] CREEPING 시작, target_sec={self.CRANK_CREEP_DISTANCE_M:.3f}')
-
-    def _handle_crank_creeping(self):
-        elapsed = self._elapsed(self.crank_creep_start_time)
-        if elapsed >= self.crank_creep_target_sec:
-            self._start_crank_turn(self.crank_turn_pending_delta)
-
-        # x, y = self.odom_x, self.odom_y
-
-        # if x is None or self.crank_creep_start_x is None:
-        #     # 위치 모르면 시간으로 폴백
-        #     self.get_logger().info(f'x is None or self.crank_creep_start_x is None')
-        #     elapsed = self._elapsed(self.crank_creep_start_time)
-        #     if elapsed >= (self.CRANK_CREEP_DISTANCE_M / self.CRANK_LINEAR_SPEED):
-        #         self._start_crank_turn(self.crank_turn_pending_delta)
-        #     return
-
-        # dist = math.hypot(x - self.crank_creep_start_x, y - self.crank_creep_start_y)
-        # if dist >= self.CRANK_CREEP_DISTANCE_M:
-        #     self._start_crank_turn(self.crank_turn_pending_delta)
-
-    def _start_crank_turn(self, target_delta_deg: float):
-        if not self.odom_received:
-            self.get_logger().warn('odom 아직 없음 - 회전 시작 보류')
-            return   # 회전 시작 자체를 막음
-        self.crank_turn_start_yaw = self.current_yaw
-        self.crank_turn_target_delta = math.radians(target_delta_deg)
-        self.crank_state = LineCourseState.TURNING
-        self.crank_state_enter_time = self.get_clock().now()
-        self._publish_cmd(Twist())
-        self.get_logger().info(f'[TRACING_CRANK] TURNING 시작, target={target_delta_deg}도')
-
-    def _handle_crank_turning(self):
-        elapsed = self._elapsed(self.crank_state_enter_time)
-        if elapsed > self.CRANK_TURN_TIMEOUT_SEC:
-            self._on_crank_failed('90도 회전 시간 초과')
-            return
-
-        yaw_diff = self._normalize_angle(self.current_yaw - self.crank_turn_start_yaw)
-        remaining = self._normalize_angle(self.crank_turn_target_delta - yaw_diff)
-
-        if abs(remaining) <= self.CRANK_TURN_TOLERANCE_RAD:
-            self._publish_cmd(Twist())
-            self.crank_state = LineCourseState.LINE_FOLLOWING
-            self.crank_line_lost_since = None
-            self.get_logger().info('[TRACING_CRANK] TURNING 완료, LINE_FOLLOWING 복귀')
-            return
-
-        direction = 1.0 if self.crank_turn_target_delta > 0 else -1.0
-        self.publish_cmd(0.0, direction * self.CRANK_TURN_ANGULAR_SPEED)
-
-    def _check_crank_arrival(self):
+    def _check_crank_arrival(self, now: float):
         try:
             t = self.tf_buffer.lookup_transform('map', 'base_link', rclpy.time.Time())
             x = t.transform.translation.x
@@ -1785,27 +1680,13 @@ class DrivingNode(Node):
             if x is None:
                 self.get_logger().warn('[TRACING_CRANK] 현재 위치를 알 수 없습니다.')
                 return
-        # with self.data_lock:
-        #     x, y = self.current_x, self.current_y
 
-        # if x is None:
-        #     self.get_logger().warn('[TRACING_CRANK] 현재 위치를 알 수 없습니다.')
-        #     return
-        
-        target = self.waypoints[1]
-        dist = math.hypot(x - float(target['x']), y - float(target['y']))
-
-
-        NEAR_MARGIN = self.CRANK_ARRIVAL_TOLERANCE_M * 1.5
-        if dist <= NEAR_MARGIN:
-            if self.crank_course_min_dist is None or dist < self.crank_course_min_dist:
-                self.crank_course_min_dist = dist
-            elif dist > self.crank_course_min_dist + 0.05:
-                self.get_logger().info(f'[TRACING_CRANK] 최근접점({self.crank_course_min_dist:.3f}m) 통과 판정')
-                self._on_crank_done()
-                return
-        if dist <= self.CRANK_ARRIVAL_TOLERANCE_M:
+        verdict = self.crank_judge.update(now, x, y)
+        if verdict.result == StageResult.PASS:
+            self.get_logger().info(f'[TRACING_CRANK] {verdict.reason}')
             self._on_crank_done()
+        elif verdict.result == StageResult.FAIL:
+            self._on_crank_failed(verdict.reason)
 
     def _on_crank_done(self):
         self.crank_state = LineCourseState.DONE
