@@ -3,7 +3,7 @@
 `driving_waypoint_node.py` 한 파일에 섞여 있던 **코스별 주행 로직**과 **성공/실패 판정 로직**을
 ROS와 무관한 순수 Python 패키지 `yeyu_control/course/` 로 분리한 결과를 정리한 문서입니다.
 
-> **현재 상태**: 순수 로직은 PC에서 pytest 64개로 검증됨. **노드(`driving_waypoint_node.py`)는 실로봇/`rclpy` 환경에서 실행해 보지 못했습니다.**
+> **현재 상태**: 순수 로직은 PC에서 pytest 70개로 검증됨. **노드(`driving_waypoint_node.py`)는 실로봇/`rclpy` 환경에서 실행해 보지 못했습니다.**
 > 실로봇 회귀 확인 전에는 `main` 에 합치지 않는 것을 권장합니다.
 
 ---
@@ -43,6 +43,8 @@ src/yeyu_control/
 │       ├── signal_judge.py          # 신호대기 판정
 │       ├── accel_judge.py           # 가속구간 속도 판정
 │       ├── frame_trigger.py         # N프레임 연속 검출 트리거
+│       ├── registry.py              # 코스별 주행기 선택 (파라미터로 교체)
+│       ├── examples.py              # 교체용 예시 주행기 (직진만 하는 StraightDriver)
 │       └── sim.py                   # 가상 차동구동 로봇 + 폐루프 하네스 (테스트용)
 └── test/
     ├── test_crank_driver.py
@@ -50,6 +52,7 @@ src/yeyu_control/
     ├── test_parking_driver.py
     ├── test_arrival_judge.py
     ├── test_signal_judge.py
+    ├── test_registry.py
     ├── test_accel_judge.py
     └── test_closed_loop_sim.py      # 주행기+판정기 폐루프 (크랭크/S자/주차/주행기 교체)
 ```
@@ -123,7 +126,31 @@ crank_control_loop (타이머)       ▼
 ```
 
 - 주행기는 "계산기"입니다. 토픽 발행, 타이머, tf, 결과 보고, TTS, 다음 구간 전환은 노드가 합니다.
-- 주행기/판정기 인스턴스는 `_reset_crank_state()`, `_reset_s_course_state()`, `_reset_parking_state()` 에서 만들어집니다 (현재 구현체는 코드에 고정 연결, 레지스트리는 없음).
+- 주행기/판정기 인스턴스는 `_reset_crank_state()`, `_reset_s_course_state()`, `_reset_parking_state()` 에서 만들어집니다. 주행기는 `registry.create_driver()` 로 **파라미터 이름**에 따라 선택됩니다 (아래 5.1).
+
+### 5.1 주행기 교체 방법 (노드 코드 수정 불필요)
+
+ROS 파라미터로 코스별 주행기를 고릅니다. 기본값은 모두 `default`.
+
+| 파라미터 | 대상 구간 |
+|---|---|
+| `crank_driver` | 크랭크 |
+| `s_course_driver` | S자 |
+| `parking_driver` | 주차 |
+
+값 형식: `default` / `register_driver()` 로 등록한 이름 / `패키지.모듈:클래스명` (인자 없이 생성 가능해야 함).
+
+```bash
+ros2 run yeyu_control driving_waypoint_node --ros-args \
+  -p crank_driver:=yeyu_control.course.examples:StraightDriver
+```
+
+- 잘못된 이름/경로는 **노드 시작 시점에 바로 실패**합니다.
+- 교체 주행기는 `CourseDriver` 를 상속해야 하며(아니면 `TypeError`), 판정기는 그대로 적용됩니다.
+- 크랭크: 교체 주행기에 `state` 속성이 없으면 도착 판정은 항상 수행됩니다.
+- 주차: 교체 주행기는 `ParkingOutput`(`done`/`failed`) 을 반환해야 구간이 끝납니다. `retry_count`, `state` 는 있으면 대시보드/디버그 이미지에 표시됩니다.
+- 기본 주행기만 노드가 만든 설정값(`CrankParams` 등)을 받습니다. 교체 주행기는 자체 설정을 가집니다.
+- 신호대기/가속구간은 교체할 주행기 클래스가 없어 이 방식의 대상이 아닙니다.
 
 ---
 
@@ -132,6 +159,7 @@ crank_control_loop (타이머)       ▼
 | 파일 | 내용 |
 |---|---|
 | 단위 테스트 6개 파일 | 주행기/판정기 규칙 (IR 조합별 명령, 회전, 라인 이탈, 주차 상태 전이, 속도 유지/하락, 제한시간 등) |
+| `test_registry.py` | 이름/임포트 경로로 주행기 선택, 오류 처리, **이름만 바꿔 같은 판정기로 채점** |
 | `test_closed_loop_sim.py` | 가상 로봇 폐루프: 크랭크 완주, S자 완주, 주차 4종, **대체 주행기(직진/웨이포인트)를 동일 판정기로 채점** |
 
 실행 (`rclpy` 불필요):
@@ -167,5 +195,5 @@ python3 -m pytest test -q --ignore=test/test_copyright.py --ignore=test/test_fla
 3. **신호대기 PASS 는 인식기 출력에 의존.** 객관 판정에는 신호등의 실제 상태(정답값)가 필요합니다.
 4. **가속구간 대기에 제한시간이 없음.** 표지판을 인식하지 못하면 `IN_PROGRESS` 로 무한 대기합니다.
 5. **크랭크/S자의 주행기 자체 중단(`abort_reason`)은 레거시.** 외부 주행기에는 `abort_reason` 이 없으므로 판정기의 제한시간(실측 후 설정)이 필요합니다.
-6. **외부(고객사) 주행기 연결은 미구현.** 계획은 ROS 토픽 어댑터(`CourseDriver` 구현체가 `cmd_vel` 을 구독)이며, 코스별 레지스트리도 아직 없습니다.
+6. **외부(고객사) 주행기 연결(ROS 토픽 어댑터)은 미구현.** 현재 교체는 같은 프로세스의 Python 클래스만 가능합니다. 고객사 주행기의 형태가 정해지면 `CourseDriver` 구현체로 어댑터를 추가하면 됩니다.
 7. 가속구간은 교체할 주행기 클래스가 없음 (Nav2 최대 속도 설정으로 가속).

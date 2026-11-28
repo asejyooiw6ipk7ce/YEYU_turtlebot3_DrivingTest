@@ -32,13 +32,14 @@ from yeyu_control.states.stage_result import StageResult
 from yeyu_control.states.linecourse_state import LineCourseState
 from yeyu_control.states.linecourse_state import SCourseState
 from yeyu_control.course.base import ArucoObservation, SensorFrame
-from yeyu_control.course.crank_driver import CrankDriver, CrankParams
-from yeyu_control.course.s_course_driver import SCourseDriver, SCourseParams
+from yeyu_control.course.crank_driver import CrankParams
+from yeyu_control.course.s_course_driver import SCourseParams
 from yeyu_control.course.arrival_judge import ArrivalJudge
 from yeyu_control.course.signal_judge import SignalJudge
 from yeyu_control.course.accel_judge import AccelZoneJudge
 from yeyu_control.course.frame_trigger import ConsecutiveFrameTrigger
-from yeyu_control.course.parking_driver import ParkingDriver, ParkingParams
+from yeyu_control.course.parking_driver import ParkingParams
+from yeyu_control.course.registry import create_driver, resolve_driver_factory
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge, CvBridgeError
 import subprocess
@@ -319,6 +320,10 @@ class DrivingNode(Node):
         self.declare_parameter('enable_debug_image', True)
         self.declare_parameter('log_throttle_sec', 1.0)
         self.declare_parameter('enable_motion', True)
+        # 코스별 주행기 선택: 'default' | 등록된 이름 | 'pkg.module:ClassName'
+        self.declare_parameter('crank_driver', 'default')
+        self.declare_parameter('s_course_driver', 'default')
+        self.declare_parameter('parking_driver', 'default')
 
     def _load_parking_parameters(self):
         self.image_topic = self.get_parameter('image_topic').value
@@ -350,6 +355,13 @@ class DrivingNode(Node):
         self.enable_debug_image = self._get_bool_parameter('enable_debug_image')
         self.log_throttle_sec = float(self.get_parameter('log_throttle_sec').value)
         self.enable_motion = self._get_bool_parameter('enable_motion')
+        self.driver_names = {
+            'TRACING_CRANK': str(self.get_parameter('crank_driver').value),
+            'TRACING_S': str(self.get_parameter('s_course_driver').value),
+            'PARKING': str(self.get_parameter('parking_driver').value),
+        }
+        for stage, name in self.driver_names.items():   # 잘못된 이름은 시작 시점에 바로 실패
+            resolve_driver_factory(stage, name)
 
         self.CRANK_LINEAR_SPEED = 0.05    # 0.03 -> 0.05
         self.CRANK_STEER_ANGULAR = 0.12   # 0.12 -> 0.15 -> 0.12
@@ -433,7 +445,7 @@ class DrivingNode(Node):
             obs = self.latest_observation
         msg.error_lateral = float(obs.x_m) if obs is not None else 0.0
         msg.error_distance = float(obs.z_m - self.parking_stop_distance_m) if obs is not None else 0.0
-        msg.retry_count = self.parking_driver.retry_count if self.parking_driver is not None else 0
+        msg.retry_count = getattr(self.parking_driver, 'retry_count', 0)
         self.status_pub.publish(msg)
 
     def _report_stage(self, stage: str, result: StageResult, reason: str = ''):
@@ -1168,7 +1180,7 @@ class DrivingNode(Node):
 
     def _reset_parking_state(self):
         if self.parking_driver is None:   # last_tracking_angular_z 를 재시도 간 유지하려고 한 번만 생성
-            self.parking_driver = ParkingDriver(ParkingParams(
+            self.parking_driver = create_driver('PARKING', self.driver_names['PARKING'], ParkingParams(
                 pre_dock_distance_m=self.pre_dock_distance_m,
                 pre_dock_tolerance_m=self.pre_dock_tolerance_m,
                 parking_stop_distance_m=self.parking_stop_distance_m,
@@ -1230,14 +1242,14 @@ class DrivingNode(Node):
             cv2.aruco.drawDetectedMarkers(debug, corners, ids)
         h, w = debug.shape[:2]
         cv2.line(debug, (w // 2, 0), (w // 2, h), (255, 255, 255), 1)
-        cv2.putText(debug, f'state={self.parking_driver.state.value if self.parking_driver else "-"}', (10, 25),
+        cv2.putText(debug, f'state={getattr(getattr(self.parking_driver, "state", None), "value", "-")}', (10, 25),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.60, (255, 255, 0), 2, cv2.LINE_AA)
 
         if observation is not None:
             cx, cy = int(observation.center_x), int(observation.center_y)
             cv2.circle(debug, (cx, cy), 5, (0, 0, 255), -1)
             info_1 = f'id={observation.marker_id} z={observation.z_m:.2f}m x={observation.x_m:.2f}m'
-            info_2 = f'bearing={observation.bearing_rad:.2f} retry={self.parking_driver.retry_count if self.parking_driver else 0}/{self.max_retry_count}'
+            info_2 = f'bearing={observation.bearing_rad:.2f} retry={getattr(self.parking_driver, "retry_count", 0)}/{self.max_retry_count}'
             cv2.putText(debug, info_1, (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 255, 0), 2, cv2.LINE_AA)
             cv2.putText(debug, info_2, (10, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 255, 0), 2, cv2.LINE_AA)
             if selected_index is not None and self.camera_matrix is not None and self.dist_coeffs is not None:
@@ -1434,7 +1446,7 @@ class DrivingNode(Node):
                 self._throttled_status_republish('TRACING_CRANK', StageResult.IN_PROGRESS)
 
             now = self._now_sec()
-            was_following = self.crank_driver.state == LineCourseState.LINE_FOLLOWING
+            was_following = getattr(self.crank_driver, 'state', LineCourseState.LINE_FOLLOWING) == LineCourseState.LINE_FOLLOWING
             out = self.crank_driver.step(now, SensorFrame(
                 ir=(self.ir_l, self.ir_c, self.ir_r),
                 yaw=self.current_yaw,
@@ -1466,7 +1478,7 @@ class DrivingNode(Node):
     def _reset_crank_state(self):
         with self.crank_lock:
             self.crank_state = LineCourseState.LINE_FOLLOWING
-            self.crank_driver = CrankDriver(CrankParams(
+            self.crank_driver = create_driver('TRACING_CRANK', self.driver_names['TRACING_CRANK'], CrankParams(
                 linear_speed=self.CRANK_LINEAR_SPEED,
                 steer_angular=self.CRANK_STEER_ANGULAR,
                 recovery_speed=self.CRANK_RECOVERY_SPEED,
@@ -1576,7 +1588,7 @@ class DrivingNode(Node):
             self.s_line_offset = None
             self.s_line_last_seen_time = self.get_clock().now()
             self.s_last_valid_offset = None   # 추가: 코스 새로 시작할 때 초기화
-            self.s_driver = SCourseDriver(SCourseParams(
+            self.s_driver = create_driver('TRACING_S', self.driver_names['TRACING_S'], SCourseParams(
                 linear_speed_max=self.S_LINEAR_SPEED_MAX,
                 linear_speed_min=self.S_LINEAR_SPEED_MIN,
                 angular_gain=self.S_ANGULAR_GAIN,
