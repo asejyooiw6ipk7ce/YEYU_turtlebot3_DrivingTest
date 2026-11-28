@@ -15,6 +15,8 @@ class SensorFrame:
     ir: Tuple[int, int, int] = (0, 0, 0)   # (좌, 중, 우)
     yaw: float = 0.0                       # odom 기준 yaw [rad]
     odom_received: bool = False
+    line_offset: Optional[float] = None      # 카메라 라인 중심 오프셋 [-1,1] (미검출 None)
+    line_last_seen: Optional[float] = None   # 라인을 마지막으로 본 시각 [sec]
 
 
 @dataclass(frozen=True)

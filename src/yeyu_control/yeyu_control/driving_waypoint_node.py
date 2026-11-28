@@ -35,6 +35,7 @@ from yeyu_control.states.linecourse_state import LineCourseState
 from yeyu_control.states.linecourse_state import SCourseState
 from yeyu_control.course.base import SensorFrame
 from yeyu_control.course.crank_driver import CrankDriver, CrankParams
+from yeyu_control.course.s_course_driver import SCourseDriver, SCourseParams
 from yeyu_control.course.arrival_judge import ArrivalJudge
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge, CvBridgeError
@@ -226,6 +227,8 @@ class DrivingNode(Node):
         self.s_line_last_seen_time = self.get_clock().now() - Duration(seconds=999.0)
         self.s_last_valid_offset = None
         self.s_course_state = SCourseState.TRACKING
+        self.s_driver = None   # _reset_s_course_state 에서 생성
+        self.s_judge = None
 
         self.fast_cb_group = ReentrantCallbackGroup()
         self.camera_cb_group = MutuallyExclusiveCallbackGroup() 
@@ -387,6 +390,7 @@ class DrivingNode(Node):
         self.S_OFFSET_DEADBAND = 0.05
         self.S_LINE_LOST_TIMEOUT_SEC = 15.0  #1.2 -> 30.0 -> 15.0
         self.S_ARRIVAL_TOLERANCE_M = 0.3   # 0.10 -> 0.15 -> 0.2 -> 0.3
+        self.S_TIME_LIMIT_SEC = None       # 판정기 제한시간(초). None이면 비활성(기존 동작 유지). 실측 후 설정
         self.S_OFFSET_JUMP_LIMIT = 0.6   # 0.4 -> 0.8 -> 0.6
         self.S_BOTTOM_BAND_HEIGHT_RATIO = 0.3   # 채택된 컨투어의 bounding box 중 하단 몇 %만으로 cx 계산할지
 
@@ -1741,26 +1745,19 @@ class DrivingNode(Node):
             offset = self.s_line_offset
             last_seen = self.s_line_last_seen_time
 
-        self._check_s_course_arrival()
-        if self.s_course_state == SCourseState.DONE:
+        now = self._now_sec()
+        self._check_s_course_arrival(now)
+        if self.s_course_state in (SCourseState.DONE, SCourseState.FAILED):
             return
 
-        if offset is None:
-            if self._elapsed(last_seen) > self.S_LINE_LOST_TIMEOUT_SEC:
-                self._on_s_course_failed('카메라에서 라인 미검출 지속')
-                return
-            self.publish_cmd(self.S_LINEAR_SPEED_MIN, 0.0)
+        out = self.s_driver.step(now, SensorFrame(
+            line_offset=offset,
+            line_last_seen=last_seen.nanoseconds * 1e-9))
+        if out.abort_reason:
+            self._on_s_course_failed(out.abort_reason)
             return
-
-        if abs(offset) < self.S_OFFSET_DEADBAND:
-            self.publish_cmd(self.S_LINEAR_SPEED_MAX, 0.0)
-            return
-
-        angular_z = self._clamp(-self.S_ANGULAR_GAIN * offset,
-                                -self.S_ANGULAR_MAX, self.S_ANGULAR_MAX)
-        linear_x = max(self.S_LINEAR_SPEED_MIN,
-                        self.S_LINEAR_SPEED_MAX * (1.0 - min(abs(offset), 1.0)))  # ? 라인대로 가는 경우 최대속도, 라인과 벗어나면 최저속도(0은 안되게)
-        self.publish_cmd(linear_x, angular_z)
+        if out.cmd is not None:
+            self.publish_cmd(out.cmd.linear, out.cmd.angular)
 
     def _reset_s_course_state(self):
         with self.s_course_lock:
@@ -1768,9 +1765,21 @@ class DrivingNode(Node):
             self.s_line_offset = None
             self.s_line_last_seen_time = self.get_clock().now()
             self.s_last_valid_offset = None   # 추가: 코스 새로 시작할 때 초기화
-            self.s_course_min_dist = None  # 최소 거리 추적용
+            self.s_driver = SCourseDriver(SCourseParams(
+                linear_speed_max=self.S_LINEAR_SPEED_MAX,
+                linear_speed_min=self.S_LINEAR_SPEED_MIN,
+                angular_gain=self.S_ANGULAR_GAIN,
+                angular_max=self.S_ANGULAR_MAX,
+                offset_deadband=self.S_OFFSET_DEADBAND,
+                line_lost_timeout_sec=self.S_LINE_LOST_TIMEOUT_SEC))
+            target = self.waypoints[3]
+            self.s_judge = ArrivalJudge(
+                float(target['x']), float(target['y']),
+                self.S_ARRIVAL_TOLERANCE_M,
+                time_limit_sec=self.S_TIME_LIMIT_SEC)
+            self.s_judge.reset(self._now_sec())
 
-    def _check_s_course_arrival(self):
+    def _check_s_course_arrival(self, now: float):
         try:
             t = self.tf_buffer.lookup_transform('map', 'base_link', rclpy.time.Time())
             x = t.transform.translation.x
@@ -1782,24 +1791,13 @@ class DrivingNode(Node):
             if x is None:
                 self.get_logger().warn('[TRACING_S] 현재 위치를 알 수 없습니다.')
                 return
-        # with self.data_lock:
-        #     x, y = self.current_x, self.current_y
-        # if x is None:
-        #     self.get_logger().warn('[TRACING_CRANK] 현재 위치를 알 수 없습니다.')
-        #     return
-        target = self.waypoints[3]
-        dist = math.hypot(x - float(target['x']), y - float(target['y'])) 
 
-        NEAR_MARGIN = self.S_ARRIVAL_TOLERANCE_M * 1.5
-        if dist <= NEAR_MARGIN:
-            if self.s_course_min_dist is None or dist < self.s_course_min_dist:
-                self.s_course_min_dist = dist
-            elif dist > self.s_course_min_dist + 0.05:   # 최근접점 지나 다시 멀어지기 시작
-                self.get_logger().info(f'[S_COURSE] 최근접점({self.s_course_min_dist:.3f}m) 통과 판정')
-                self._on_s_course_done()
-                return
-        if dist <= self.S_ARRIVAL_TOLERANCE_M:
+        verdict = self.s_judge.update(now, x, y)
+        if verdict.result == StageResult.PASS:
+            self.get_logger().info(f'[S_COURSE] {verdict.reason}')
             self._on_s_course_done()
+        elif verdict.result == StageResult.FAIL:
+            self._on_s_course_failed(verdict.reason)
 
     def _on_s_course_done(self):
         self.s_course_state = SCourseState.DONE
