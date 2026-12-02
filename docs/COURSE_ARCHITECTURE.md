@@ -28,7 +28,7 @@ ROS와 무관한 순수 Python 패키지 `yeyu_control/course/` 로 분리한 �
 ```
 src/yeyu_control/
 ├── yeyu_control/
-│   ├── driving_waypoint_node.py     # 노드 1개 (2,174줄 → 1,864줄). 구간 진행/보고/TTS/LED/Nav2
+│   ├── driving_waypoint_node.py     # 노드 1개 (2,174줄 → 1,898줄, 커밋 13d05a0 기준). 구간 진행/보고/TTS/LED/Nav2
 │   ├── states/                      # 기존 enum (변경 없음)
 │   │   ├── driving_mode.py
 │   │   ├── linecourse_state.py
@@ -212,6 +212,10 @@ python3 -m pytest test -q --ignore=test/test_copyright.py --ignore=test/test_fla
 | 4 | 주차: 일부 정지 명령이 `enable_motion=False` 일 때 발행되지 않음 | 디버그 모드에서만 차이 |
 | 5 | 주차: 탐색 회전 명령도 `publish_cmd` 클램프를 거침 | 기본 최대 각속도 0.8 에서는 영향 없음 |
 | 6 | `CourseDriver.reset()` → `reset(now)` | 내부 API 변경 |
+| 7 | 신호대기/가속구간 인식기 예외를 노드가 잡아 `'unknown'`(미검출)으로 처리 (`_run_recognizer`) | 기본 색상 검출은 예외가 거의 없어 영향 작음. 교체 인식기 보호용 |
+| 8 | 구간 진입 시 `signal_recognizer.reset()` / `speed_sign_recognizer.reset()` 호출 | 기본 구현은 `reset()` 이 비어 있어 영향 없음 |
+| 9 | 주차 주행기를 노드 수명 동안 1개만 만들고 `reset(now)` 로 재사용 | 원본의 `last_tracking_angular_z` 재시도 간 유지 동작을 보존하려는 것 |
+| 10 | 판정기가 FAIL 을 낼 수 있는 경로(`time_limit_sec`) 추가 | 기본 `None` 이라 비활성 |
 
 ---
 
